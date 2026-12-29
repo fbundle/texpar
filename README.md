@@ -1,5 +1,8 @@
 # texpar
 
+> [!CAUTION]
+> PROJECT MADE ENTIRELY WITH AI - INCLUDING THIS README
+
 Builds a LaTeX document in parallel: one `pdflatex` process per `\include`d file, merged into a single PDF. After an edit, only the files affected by it are compiled again.
 
 Table of contents, cross-references, numbering, links, bookmarks and SyncTeX (jumping between source and PDF) work as in a normal build.
