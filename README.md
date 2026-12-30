@@ -101,12 +101,9 @@ Some of these are only found by building. texpar remembers them; after fixing th
 
 ## Cache
 
-Work files are kept outside the project:
+Work files are kept in a hidden folder, `.texpar`, next to `main.tex`. It contains its own `.gitignore`, so git does not see it.
 
-- macOS: `~/Library/Caches/texpar`
-- Linux: `~/.cache/texpar`, or `$XDG_CACHE_HOME/texpar` if that is set
-
-You can delete this folder at any time. The next build starts from nothing.
+You can delete it at any time; the next build starts from nothing. It survives moving or renaming the project.
 
 ## If something goes wrong
 
