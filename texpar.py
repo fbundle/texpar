@@ -18,7 +18,7 @@ TeX format, so that the processes do not each load it again.
 
 If a document cannot be split safely (no \include, bibliography, index, another
 engine, ...) texpar prints the reason and does a normal build instead.
-Work files live in ~/Library/Caches/texpar (macOS) or ~/.cache/texpar.
+Work files live in the hidden folder .texpar next to main.tex. It can be deleted at any time.
 """
 import argparse, gzip, hashlib, json, os, re, shutil, subprocess, sys, time, warnings
 from concurrent.futures import ThreadPoolExecutor
@@ -33,8 +33,7 @@ warnings.filterwarnings('ignore', message='.*named destinations.*')
 
 PLACES = ['~/bin', '/usr/local/bin', '/Library/TeX/texbin', '/opt/homebrew/bin',
           '/Applications/MiKTeX Console.app/Contents/bin']
-CACHE = Path.home() / 'Library/Caches' if sys.platform == 'darwin' else \
-    Path(os.environ.get('XDG_CACHE_HOME') or Path.home() / '.cache')
+CACHE = '.texpar'
 PATH = os.pathsep.join([os.environ.get('PATH', '')] + [os.path.expanduser(p) for p in PLACES])
 ENV = dict(os.environ, PATH=PATH, max_print_line='1000')
 
@@ -78,6 +77,8 @@ WHOLE = [   # features that need the whole document in one run
 READS = re.compile(r'\\(usepackage|RequirePackage|documentclass|LoadClass|input|subfile|includegraphics|includepdf|'
                    r'graphicspath|lstinputlisting|verbatiminput|VerbatimInput|inputminted)(?![A-Za-z@])')
 UP = re.compile(r'texpar-up(\d+)/')
+# Whatever prints the date must be compiled again on another day.
+DATED = re.compile(r'\\(today|year|month|day|time|currenttime|pdfcreationdate|DTM\w+)(?![A-Za-z@])|\{datetime2?\}')
 # counters that never show in the output
 HIDDEN = {'Item', 'Hfootnote', 'enumi', 'enumii', 'enumiii', 'enumiv', 'mpfootnote', 'parentequation', 'mdfcountframes'}
 
@@ -143,6 +144,13 @@ def clone(f, g):
         return
     if sys.platform != 'darwin' or subprocess.run(['cp', '-cp', f, g], capture_output=True).returncode:
         shutil.copy2(f, g)
+
+
+def visible(folder):
+    """All files below folder, without hidden folders such as .git and .texpar."""
+    for root, dirs, names in os.walk(folder):
+        dirs[:] = sorted(d for d in dirs if not d.startswith('.') and d != CACHE)
+        yield from (Path(root, n) for n in sorted(names))
 
 
 # ---- reading LaTeX source ---------------------------------------------------
@@ -301,6 +309,9 @@ class Doc:
         self.by_page = re.search(r'pageref|vref|vpage', ''.join(places.values()), re.I)
         places |= {f.name: mask(self.source(f)) for f in [*self.files, *self.outside]
                    if f.suffix in ('.sty', '.cls') and f.stem in self.pre}
+        # \date{\today} in the preamble only matters for the title page, in the front matter
+        self.day, setup = time.strftime('%Y-%m-%d'), ''.join(t for f, t in places.items() if f[:-4] not in self.units)
+        self.daily = bool(DATED.search(re.sub(r'\\date\s*\{\s*\\today\s*\}', '', setup)))
         for pattern, why in WHOLE:
             for place, t in places.items():
                 if found := re.search(pattern, t):
@@ -308,9 +319,14 @@ class Doc:
         if re.search(r'\\include\b', ''.join(self.text.values())):
             raise NotParallel(r'\include is used inside another file')
 
+        cache.mkdir(parents=True, exist_ok=True)
+        write(cache.parent / '.gitignore', '*\n')   # git ignores the whole folder
         self.state = json.loads(read(cache / 'state.json') or '{}')
+        # SyncTeX holds full paths: merge again if the project was moved
+        self.at = self.state.pop('at', None)
         self.ran, self.failed, self.synced, self.fmt, self.work = [], [], set(), None, 0.0
-        self.common = digest(self.tex, *extra, *(x for f in [*self.files, *self.outside] for x in (f, f.stat().st_mtime_ns)))
+        self.common = digest(self.tex, *extra, *(x for f in [*self.files, *self.outside]
+                               for x in (os.path.relpath(f, self.src), f.stat().st_mtime_ns)))
 
     def expand(self, text, where, depth=0):
         def sub(m):
@@ -335,7 +351,7 @@ class Doc:
             for p in re.finditer(r'(?<=[{,\s"])((?:\.\./)+)([^{},"]*)', text[m.start():end]):
                 target = self.src / p[0].strip()
                 if target.is_dir():
-                    names = [g for g in islice(target.rglob('*'), 5001) if g.is_file()]
+                    names = [g for g in islice(visible(target), 5001) if g.is_file()]
                     if len(names) > 1000:       # not a folder of figures
                         continue
                 elif target.is_file():
@@ -360,7 +376,7 @@ class Doc:
         """Every file a part may need. Large files only if some source mentions them."""
         found, seen, skip = [], 0, {self.src / f'{u}.tex' for u in self.units}
         for root, dirs, names in os.walk(self.src):
-            dirs[:] = sorted(d for d in dirs if not d.startswith('.') and d != 'node_modules')
+            dirs[:] = sorted(d for d in dirs if not d.startswith('.') and d not in (CACHE, 'node_modules'))
             seen += len(names)
             if seen > 5000:
                 raise NotParallel('its folder has too many files')
@@ -406,7 +422,7 @@ class Doc:
     def make_format(self):
         """Load the preamble once and save the state of TeX after it."""
         d = self.cache / 'fmt'
-        key, made = digest(self.common, self.pre), d / f'{self.name}.fmt'
+        key, made = digest(self.common, self.pre, self.day if self.daily else ''), d / f'{self.name}.fmt'
         if self.state.get('format') != key:
             self.state['format'] = key
             made.unlink(missing_ok=True)
@@ -521,7 +537,8 @@ class Doc:
         aux = '\n'.join(['\\relax', '\\providecommand\\hyper@newdestlabel[2]{}', *foreign, *labels[u], ''])
         return dict(u=u, body=body, setup=setup, aux=aux, lists=lists, key=digest(
             self.common, self.pre, body, setup, self.text[u], read(self.src / f'{u}.tex') if u else '',
-            *self.shown(foreign), *sorted(lists.items())))
+            *self.shown(foreign), *sorted(lists.items()),
+            self.day if u is None or self.daily or DATED.search(self.text[u]) else ''))
 
     def record(self, job, **more):
         """Run a job and remember what came out of it."""
@@ -645,7 +662,7 @@ class Doc:
                 break
         else:
             raise NotParallel('its numbering did not settle')
-        write(self.cache / 'state.json', json.dumps(self.state))
+        write(self.cache / 'state.json', json.dumps(dict(self.state, at=str(self.src))))
         self.check_macros()
         if self.failed:
             self.logs()
@@ -759,7 +776,7 @@ class Doc:
         def tag(n):
             return 1 if int(n) == 1 else int(n) + 1000 * k
         side = d / 'synctex.part'
-        key = f'{k} {shift} {(d / f"{self.name}.synctex.gz").stat().st_mtime_ns}\n'
+        key = f'{self.src} {k} {shift} {(d / f"{self.name}.synctex.gz").stat().st_mtime_ns}\n'
         old = read(side)
         if old.startswith(key):
             return old[len(key):]
@@ -768,14 +785,13 @@ class Doc:
         s = re.sub(r'^(?:SyncTeX Version|Output|Magnification|Unit|X Offset|Y Offset|Content):.*\n|^!.*\n', '', s, flags=re.M)
         s = re.sub(r'^([\[(hvxkgr$<f])(\d+)', lambda m: f'{m[1]}{tag(m[2])}', s, flags=re.M)
         s = re.sub(r'^([{}])(\d+)', lambda m: f'{m[1]}{int(m[2]) + shift}', s, flags=re.M)
-        here = [str(d), os.path.realpath(d)]
+        here = f'/{CACHE}/{self.name}/{d.name}/'     # the project may have been moved since
 
         def inp(m):
             p = m[2]
-            for h in here:
-                if p.startswith(h + '/'):
-                    p = UP.sub(lambda m: '../' * int(m[1]), os.path.normpath(p[len(h) + 1:]))
-                    p = os.path.normpath(self.src / p)
+            if here in p:
+                p = UP.sub(lambda m: '../' * int(m[1]), os.path.normpath(p.split(here)[-1]))
+                p = os.path.normpath(self.src / p)
             return f'Input:{tag(m[1])}:{p}'
         s = re.sub(r'^Input:(\d+):(.*)$', inp, s, flags=re.M)
         write(side, key + s)
@@ -844,7 +860,7 @@ def normal_build(main, engine, extra, cache):
         run(engine, *extra, '-synctex=1', '-interaction=nonstopmode', main.name)
         if not pdf.exists() or pdf.stat().st_mtime < start:
             die('no PDF\n' + errors(read(src / f'{name}.log')))
-        bibs = [f.stat().st_mtime_ns for f in sorted(src.rglob('*.bib'))] if n == 1 else bibs
+        bibs = [f.stat().st_mtime_ns for f in visible(src) if f.suffix == '.bib'] if n == 1 else bibs
         cites = re.findall(r'^\\(?:citation|bibdata|bibstyle)\{.*', '\n'.join(auxfiles()), re.M)
         bcf, idx = src / f'{name}.bcf', src / f'{name}.idx'
         if bcf.exists() and bcf.stat().st_mtime >= start:
@@ -855,7 +871,10 @@ def normal_build(main, engine, extra, cache):
             once(['makeindex', name], read(idx))
         if snapshot() == before:
             break
-    write(cache / 'tools.json', json.dumps(done))
+    if done:
+        cache.mkdir(parents=True, exist_ok=True)
+        write(cache.parent / '.gitignore', '*\n')
+        write(cache / 'tools.json', json.dumps(done))
     return n, '\n'.join(problems.values())
 
 
@@ -868,17 +887,16 @@ def main():
     t, path = time.time(), Path(a.main).resolve()
     if not path.exists():
         die(f'{path} not found')
-    cache = CACHE / 'texpar' / f'{path.stem}-{digest(path)[:10]}'
+    cache = path.parent / CACHE / path.stem
     if a.clean:
         shutil.rmtree(cache, ignore_errors=True)
-    cache.mkdir(parents=True, exist_ok=True)
     engine, refused, doc = find_engine(path), cache / 'refused.txt', None
     try:
         if refused.exists():
             raise NotParallel(read(refused))
         doc = Doc(path, engine, a.j, extra, cache)
         doc.build()
-        if doc.ran or not (doc.src / f'{doc.name}.pdf').exists():
+        if doc.ran or doc.at != str(doc.src) or not (doc.src / f'{doc.name}.pdf').exists():
             first, pages = doc.merge_pdf()
             doc.merge_synctex(first)
             doc.logs()
